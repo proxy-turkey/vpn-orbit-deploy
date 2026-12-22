@@ -195,11 +195,50 @@ def _doh_dns_server(
     return entry
 
 
-def build_server_config(uuid: str, listen: str, port: int) -> dict:
-    """TLS sonlandırıcı arkasında çalışan, TUN'suz VMess AEAD WS sunucusu."""
+def build_server_config(
+    uuid: str, listen: str, port: int, udp_guard_port: int | None = None
+) -> dict:
+    """TLS sonlandırıcı arkasında çalışan, TUN'suz VMess AEAD WS sunucusu.
+
+    Varsayılan TCP-only'dir. `udp_guard_port` verilirse (deneysel UDP pilotu)
+    tüm UDP, loopback'teki SOCKS5 UDP koruma sürecine yönlendirilir; doğrudan
+    UDP çıkışı yoktur.
+    """
     validate_bind(listen)
     if not 1 <= int(port) <= 65535:
         raise ValueError("port 1-65535 arasında olmalıdır")
+    if udp_guard_port is not None:
+        if (
+            isinstance(udp_guard_port, bool)
+            or not isinstance(udp_guard_port, int)
+            or not 1 <= udp_guard_port <= 65535
+        ):
+            raise ValueError("udp_guard_port 1-65535 arasında bir tam sayı olmalıdır")
+        if udp_guard_port == int(port):
+            raise ValueError("udp_guard_port iç VMess portundan farklı olmalıdır")
+
+    outbounds: list[dict] = [{"type": "direct", "tag": "direct"}]
+    if udp_guard_port is None:
+        udp_rule = {"network": "udp", "action": "reject"}
+    else:
+        outbounds.append(
+            {
+                "type": "socks",
+                "tag": "udp-guard",
+                "server": "127.0.0.1",
+                "server_port": udp_guard_port,
+                "version": "5",
+                "network": "udp",
+                # Koruma süreci ham SOCKS5 UDP datagramlarını kendisi doğrular.
+                "udp_over_tcp": False,
+            }
+        )
+        udp_rule = {
+            "network": "udp",
+            "action": "route",
+            "outbound": "udp-guard",
+        }
+
     return {
         # Üretimde tüm sunucu günlüğü kapalı: hedef adresler sızmasın.
         "log": {"disabled": True},
@@ -217,13 +256,14 @@ def build_server_config(uuid: str, listen: str, port: int) -> dict:
                 "transport": {"type": "ws", "path": WS_PATH},
             }
         ],
-        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "outbounds": outbounds,
         "route": {
             "rules": [
-                # Tüm UDP ilk kuralda reddedilir: hedefsiz/çoklu paketli UDP
-                # hedefleri güvenilir biçimde denetlenemez. Çıkış TCP-only'dir;
-                # uzak DoH (HTTPS/TCP) ve VMess WS (TCP) etkilenmez.
-                {"network": "udp", "action": "reject"},
+                # Varsayılan olarak tüm UDP ilk kuralda reddedilir: hedefsiz/çoklu
+                # paketli UDP hedefleri güvenilir biçimde denetlenemez. Deneysel
+                # pilot açıksa UDP yalnızca udp-guard koruma sürecine yönlenir;
+                # doğrudan UDP çıkışına geri düşüş yoktur. TCP kuralları aynıdır.
+                udp_rule,
                 # Alan adlarını önce IPv4 (A) olarak çöz, A yoksa IPv6 (AAAA)
                 # kullan: sonraki IP kuralları hem çözülen hem de literal adreslere
                 # uygulanır ve doğrudan çıkış aynı adresleri kullanır.
@@ -250,8 +290,14 @@ def build_client_config(
     uuid: str,
     auth_token: str,
     exclude_ips: Iterable[str] = (),
+    enable_udp: bool = False,
 ) -> dict:
-    """Fedora 43 x86_64 için tam TUN'lu, DNS hijack'li VMess AEAD WS istemcisi."""
+    """Fedora 43 x86_64 için tam TUN'lu, DNS hijack'li VMess AEAD WS istemcisi.
+
+    Varsayılan olarak DNS hijack'ten sonra kalan tüm UDP reddedilir. İsteğe bağlı
+    `enable_udp=True` yalnızca bu UDP reddini kaldırır; DNS hijack ve IPv6 reddi
+    korunur, VMess varsayılan UDP desteğini multiplex olmadan kullanır.
+    """
     domain = validate_domain(domain)
     auth_token = validate_auth_token(auth_token)
     # Bootstrap DoH ve VMess sunucusunun IP'leri host policy routing'de TUN'a
@@ -264,6 +310,19 @@ def build_client_config(
     bootstrap = _doh_dns_server("bootstrap", HYAENA_DOH_IP, "direct")
     # Uzak DoH sunucusunun alan adı bootstrap üzerinden IPv4 olarak çözülür.
     remote = _doh_dns_server("remote", HYAENA_DOH_HOST, "proxy", "bootstrap")
+    rules = [
+        {"action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"port": 53, "action": "hijack-dns"},
+    ]
+    if not enable_udp:
+        # DNS hijack kurallarından hemen sonra kalan tüm UDP reddedilir;
+        # böylece UDP QUIC/game/VoIP trafiği proxy'de zaman aşımına uğramaz.
+        # Uygulama DNS'i yukarıda yakalanır; sing-box'un kendi DoH'u HTTPS/TCP,
+        # VMess taşıması WS/TCP olduğundan bu kuraldan etkilenmez.
+        rules.append({"network": "udp", "action": "reject"})
+    # TUN IPv6 trafiğini yakalar; dışarı sızmak yerine burada reddedilir.
+    rules.append({"ip_version": 6, "action": "reject"})
     return {
         "log": {"level": "warn", "timestamp": True},
         "dns": {
@@ -321,18 +380,7 @@ def build_client_config(
                 "server": "bootstrap",
                 "strategy": "ipv4_only",
             },
-            "rules": [
-                {"action": "sniff"},
-                {"protocol": "dns", "action": "hijack-dns"},
-                {"port": 53, "action": "hijack-dns"},
-                # DNS hijack kurallarından hemen sonra kalan tüm UDP reddedilir;
-                # böylece UDP QUIC/game/VoIP trafiği proxy'de zaman aşımına uğramaz.
-                # Uygulama DNS'i yukarıda yakalanır; sing-box'un kendi DoH'u HTTPS/TCP,
-                # VMess taşıması WS/TCP olduğundan bu kuraldan etkilenmez.
-                {"network": "udp", "action": "reject"},
-                # TUN IPv6 trafiğini yakalar; dışarı sızmak yerine burada reddedilir.
-                {"ip_version": 6, "action": "reject"},
-            ],
+            "rules": rules,
             "final": "proxy",
         },
     }

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,9 @@ import orbitlib  # noqa: E402
 
 DEFAULT_AUTH_KEYS = ROOT / "server" / "authorized_keys.json"
 STARTUP_TIMEOUT = 10.0
+RELEASE_UDP_RUN_COMMAND = (
+    "python3 server/launch.py --bind 0.0.0.0 --allow-root --enable-udp"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -66,13 +70,21 @@ def fail(message: str) -> int:
     return 2
 
 
-def pick_free_loopback_port(exclude: int | None = None) -> int:
+def pick_free_loopback_port(
+    exclude: int | Iterable[int] | None = None,
+) -> int:
     """127.0.0.1 üzerinde geçici olarak boş bir TCP portu seçer."""
+    if exclude is None:
+        excluded: set[int] = set()
+    elif isinstance(exclude, int):
+        excluded = {exclude}
+    else:
+        excluded = set(exclude)
     for _ in range(32):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        if port != exclude:
+        if port not in excluded:
             return port
     raise RuntimeError("boş loopback portu bulunamadı")
 
@@ -175,6 +187,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="root (euid 0) çalışmayı açıkça kabul et (ör. Orbit konteyneri; varsayılan reddedilir)",
     )
+    parser.add_argument(
+        "--enable-udp",
+        action="store_true",
+        help=(
+            "deneysel UDP pilotunu aç: tüm UDP'yi loopback udp-guard sürecine "
+            "yönlendir (varsayılan kapalı; eski sabit Orbit çağrısı yalnızca "
+            "bitişik flux.json runCommand'ı bu bayrağı içeriyorsa otomatik açılır)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if os.geteuid() == 0 and not args.allow_root:
@@ -204,11 +225,19 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         internal_port = pick_free_loopback_port(exclude=port)
+        udp_guard_port = (
+            pick_free_loopback_port(exclude={port, internal_port})
+            if args.enable_udp
+            else None
+        )
     except RuntimeError as exc:
         return fail(str(exc))
 
     config = orbitlib.build_server_config(
-        uuid=orbitlib.PUBLIC_VMESS_UUID, listen="127.0.0.1", port=internal_port
+        uuid=orbitlib.PUBLIC_VMESS_UUID,
+        listen="127.0.0.1",
+        port=internal_port,
+        udp_guard_port=udp_guard_port,
     )
     tempdir = Path(tempfile.mkdtemp(prefix="orbit-server-"))
     os.chmod(tempdir, 0o700)
@@ -253,6 +282,29 @@ def main(argv: list[str] | None = None) -> int:
             "(TLS sonlandırıcı arkasında) başlatılıyor.",
             flush=True,
         )
+        udp_guard = None
+        if udp_guard_port is not None:
+            print(
+                f"Flux Orbit: deneysel UDP pilotu etkin (udp-guard 127.0.0.1:{udp_guard_port}).",
+                flush=True,
+            )
+            udp_guard = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT / "server" / "udp_guard.py"),
+                    "--port",
+                    str(udp_guard_port),
+                ],
+                env=child_env,
+            )
+            children.append(udp_guard)
+            if stop_requested:
+                return 0
+            if not wait_for_tcp("127.0.0.1", udp_guard_port, udp_guard):
+                if stop_requested:
+                    return 0
+                return fail("UDP koruma süreci zamanında yanıt vermedi")
+
         sing_box = subprocess.Popen(
             [str(binary), "run", "--disable-color", "-c", str(config_path)],
             env=child_env,
@@ -291,6 +343,10 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             if stop_requested:
                 return 0
+            if udp_guard is not None:
+                guard_rc = udp_guard.poll()
+                if guard_rc is not None:
+                    return _exit_code(guard_rc)
             sing_rc = sing_box.poll()
             if sing_rc is not None:
                 return _exit_code(sing_rc)
@@ -304,5 +360,26 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(tempdir, ignore_errors=True)
 
 
+def release_manifest_enables_legacy_udp() -> bool:
+    """Bitişik ROOT/flux.json güncel runCommand ile UDP pilotuna izin veriyor mu."""
+    try:
+        with (ROOT / "flux.json").open(encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("runCommand") == RELEASE_UDP_RUN_COMMAND
+    )
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    argv = list(sys.argv[1:])
+    # Eski Orbit sabit çağrısı (--bind 0.0.0.0 --allow-root) tek başına UDP'yi
+    # açmaz; bitişik ROOT/flux.json yalnızca bu bayrağı içeren güncel runCommand'ı
+    # taşıyorsa açılır. Eksik/geçersiz/eski manifest TCP-only'ye kapalı kalır.
+    # Diğer çağrılar yalnızca açık --enable-udp bayrağıyla UDP pilotunu açar.
+    if argv == ["--bind", "0.0.0.0", "--allow-root"]:
+        if release_manifest_enables_legacy_udp():
+            argv.append("--enable-udp")
+    raise SystemExit(main(argv))
