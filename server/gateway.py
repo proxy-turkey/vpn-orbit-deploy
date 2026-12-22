@@ -12,10 +12,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import re
 import signal
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,13 @@ CONNECT_TIMEOUT = 5.0
 HEALTH_TIMEOUT = 2.0
 MAX_CONNECTIONS = 128
 READ_CHUNK = 65536
+IPV6_DIAG_PATH = "/_diag/ipv6"
+IPV6_DIAG_PORT = 443
+IPV6_DIAG_TIMEOUT = 3.0
+IPV6_DIAG_TARGETS = (
+    ("cloudflare", "2606:4700:4700::1111"),
+    ("google", "2001:4860:4860::8888"),
+)
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 RESPONSE_UNAUTHORIZED = (
@@ -54,6 +62,20 @@ async def _close_writer(writer: asyncio.StreamWriter | None) -> None:
         await writer.wait_closed()
 
 
+async def _probe_tcp(host: str, port: int, timeout: float) -> bool:
+    """TCP bağlantısı kurup hemen kapatarak hedefe erişilebilirliği döndürür."""
+    writer: asyncio.StreamWriter | None = None
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout
+        )
+        return True
+    except (OSError, asyncio.TimeoutError):
+        return False
+    finally:
+        await _close_writer(writer)
+
+
 async def _send_bytes(writer: asyncio.StreamWriter, data: bytes) -> None:
     try:
         writer.write(data)
@@ -62,14 +84,22 @@ async def _send_bytes(writer: asyncio.StreamWriter, data: bytes) -> None:
         pass
 
 
-async def _send_response(writer: asyncio.StreamWriter, status: str, body: bytes) -> None:
-    head = (
-        f"HTTP/1.1 {status}\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        "Connection: close\r\n"
-        "Cache-Control: no-store\r\n"
-        "\r\n"
-    ).encode("ascii")
+async def _send_response(
+    writer: asyncio.StreamWriter,
+    status: str,
+    body: bytes,
+    *,
+    content_type: str | None = None,
+) -> None:
+    lines = [
+        f"HTTP/1.1 {status}",
+        f"Content-Length: {len(body)}",
+        "Connection: close",
+        "Cache-Control: no-store",
+    ]
+    if content_type is not None:
+        lines.append(f"Content-Type: {content_type}")
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
     await _send_bytes(writer, head + body)
 
 
@@ -134,12 +164,14 @@ class Gateway:
         keys: Mapping[str, object],
         *,
         max_connections: int | None = None,
+        ipv6_probe: Callable[[str, int, float], Awaitable[bool]] | None = None,
     ) -> None:
         self.upstream_port = upstream_port
         self.keys = keys
         self.max_connections = (
             MAX_CONNECTIONS if max_connections is None else max_connections
         )
+        self.ipv6_probe = _probe_tcp if ipv6_probe is None else ipv6_probe
         self.active_connections = 0
 
     async def _handle_health(self, writer: asyncio.StreamWriter) -> None:
@@ -160,6 +192,16 @@ class Gateway:
         else:
             await _send_response(writer, "503 Service Unavailable", b"unavailable\n")
 
+    def _valid_auth(self, headers: Mapping[str, list[str]]) -> bool:
+        auth_values = headers.get(orbitlib.AUTH_HEADER.lower(), [])
+        if len(auth_values) != 1:
+            return False
+        try:
+            orbit_auth.verify_token(auth_values[0], self.keys)
+        except (orbit_auth.AuthError, ValueError):
+            return False
+        return True
+
     def _authorized_request(
         self,
         method: str,
@@ -172,14 +214,42 @@ class Gateway:
         upgrades = headers.get("upgrade", [])
         if len(upgrades) != 1 or upgrades[0].strip().lower() != "websocket":
             return False
-        auth_values = headers.get(orbitlib.AUTH_HEADER.lower(), [])
-        if len(auth_values) != 1:
+        return self._valid_auth(headers)
+
+    def _authorized_diag_request(
+        self,
+        method: str,
+        target: str,
+        version: str,
+        headers: Mapping[str, list[str]],
+    ) -> bool:
+        if method != "GET" or target != IPV6_DIAG_PATH or version != "HTTP/1.1":
             return False
-        try:
-            orbit_auth.verify_token(auth_values[0], self.keys)
-        except (orbit_auth.AuthError, ValueError):
-            return False
-        return True
+        return self._valid_auth(headers)
+
+    async def _probe_ipv6(self) -> dict[str, object]:
+        async def probe_one(host: str) -> bool:
+            try:
+                return bool(
+                    await self.ipv6_probe(host, IPV6_DIAG_PORT, IPV6_DIAG_TIMEOUT)
+                )
+            except Exception:
+                return False
+
+        results = await asyncio.gather(
+            *(probe_one(host) for _, host in IPV6_DIAG_TARGETS)
+        )
+        targets = {
+            name: ("reachable" if ok else "unreachable")
+            for (name, _), ok in zip(IPV6_DIAG_TARGETS, results)
+        }
+        return {"ipv6": any(results), "targets": targets}
+
+    async def _handle_ipv6_diag(self, writer: asyncio.StreamWriter) -> None:
+        body = json.dumps(await self._probe_ipv6(), separators=(",", ":")).encode(
+            "ascii"
+        )
+        await _send_response(writer, "200 OK", body, content_type="application/json")
 
     async def _relay(
         self,
@@ -234,6 +304,13 @@ class Gateway:
 
             if method == "GET" and target == "/healthz" and version == "HTTP/1.1":
                 await self._handle_health(writer)
+                return
+
+            if method == "GET" and target == IPV6_DIAG_PATH:
+                if not self._authorized_diag_request(method, target, version, headers):
+                    await _send_bytes(writer, RESPONSE_UNAUTHORIZED)
+                    return
+                await self._handle_ipv6_diag(writer)
                 return
 
             if not self._authorized_request(method, target, version, headers):

@@ -9,7 +9,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 SING_BOX_VERSION = "1.14.10"
 RELEASE_URL = (
@@ -29,8 +29,9 @@ MAX_AUTH_TOKEN_LENGTH = 4096
 # loopback'teki ağ geçidi erişebildiği için tek başına erişim sağlamaz.
 PUBLIC_VMESS_UUID = "7b0f5c1e-4c1a-4f0e-9f6d-2f7d9a6b3c58"
 DEFAULT_PORT = 8080
-CLOUDFLARE_DOH_IP = "1.1.1.1"
-CLOUDFLARE_DOH_NAME = "cloudflare-dns.com"
+HYAENA_DOH_HOST = "vpn.hyaena.qzz.io"
+HYAENA_DOH_IP = "188.114.97.3"
+DOH_PATH = "/dns-query"
 # IANA IPv4 special-purpose: genel İnternet'e yönlendirilemeyen/ayrılmış aralıklar.
 IPV4_DENY_CIDRS = [
     "0.0.0.0/8",
@@ -49,8 +50,19 @@ IPV4_DENY_CIDRS = [
     "224.0.0.0/4",
     "240.0.0.0/4",
 ]
-# Tüm IPv6 ve IPv4-eşlemeli (::ffff:0:0/96) hedefler reddedilir.
-IPV6_DENY_CIDRS = ["::/0", "::ffff:0:0/96"]
+# Genel unicast IPv6 (2000::/3) dışındaki tüm hedefler ve 2000::/3 içindeki
+# özel/ayrılmış aralıklar reddedilir; global IPv6 çıkışı serbesttir.
+IPV6_DENY_CIDRS = [
+    "::/3",
+    "4000::/2",
+    "8000::/1",
+    "2001::/23",
+    "2001:db8::/32",
+    "3fff::/20",
+    "2002::/16",
+    "::ffff:0:0/96",
+    "64:ff9b::/96",
+]
 METADATA_CIDRS = [
     "169.254.169.254/32",
     "169.254.170.2/32",
@@ -60,6 +72,46 @@ METADATA_CIDRS = [
 SMTP_PORTS = [25, 465, 587]
 
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_IPV4_DENY_NETWORKS = tuple(
+    ipaddress.ip_network(cidr) for cidr in IPV4_DENY_CIDRS
+)
+
+
+def validate_public_ipv4(value: str) -> str:
+    """Genel İnternet'e yönlendirilebilen bir IPv4 adresini doğrular."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError("adres genel bir IPv4 adresi olmalıdır")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError("adres genel bir IPv4 adresi olmalıdır") from exc
+    if (
+        not isinstance(address, ipaddress.IPv4Address)
+        or not address.is_global
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+        or any(address in network for network in _IPV4_DENY_NETWORKS)
+    ):
+        raise ValueError("adres genel bir IPv4 adresi olmalıdır")
+    return str(address)
+
+
+def _route_exclude_addresses(exclude_ips: Iterable[str]) -> list[str]:
+    if isinstance(exclude_ips, (str, bytes)):
+        raise ValueError("hariç tutulacak adresler bir liste olmalıdır")
+    addresses = [f"{HYAENA_DOH_IP}/32"]
+    seen = {HYAENA_DOH_IP}
+    for raw in exclude_ips:
+        address = validate_public_ipv4(raw)
+        if address in seen:
+            raise ValueError("yinelenen hariç tutulan IPv4 adresi")
+        seen.add(address)
+        addresses.append(f"{address}/32")
+    return addresses
 
 
 def validate_auth_token(token: str) -> str:
@@ -124,17 +176,23 @@ def validate_bind(value: str) -> str:
     return str(address)
 
 
-def _mtls_dns_server(tag: str, detour: str | None = None) -> dict:
-    server = {
+def _doh_dns_server(
+    tag: str, server: str, detour: str, domain_resolver: str | None = None
+) -> dict:
+    entry = {
         "type": "https",
         "tag": tag,
-        "server": CLOUDFLARE_DOH_IP,
-        "path": "/dns-query",
-        "tls": {"enabled": True, "server_name": CLOUDFLARE_DOH_NAME},
+        "server": server,
+        "path": DOH_PATH,
+        "tls": {"enabled": True, "server_name": HYAENA_DOH_HOST},
+        "detour": detour,
     }
-    if detour is not None:
-        server["detour"] = detour
-    return server
+    if domain_resolver is not None:
+        entry["domain_resolver"] = {
+            "server": domain_resolver,
+            "strategy": "ipv4_only",
+        }
+    return entry
 
 
 def build_server_config(uuid: str, listen: str, port: int) -> dict:
@@ -166,12 +224,14 @@ def build_server_config(uuid: str, listen: str, port: int) -> dict:
                 # hedefleri güvenilir biçimde denetlenemez. Çıkış TCP-only'dir;
                 # uzak DoH (HTTPS/TCP) ve VMess WS (TCP) etkilenmez.
                 {"network": "udp", "action": "reject"},
-                # IPv6 ve IPv4-eşlemeli IPv6 hedefleri hiçbir çözümden önce reddedilir.
-                {"ip_version": 6, "action": "reject"},
+                # Alan adlarını önce IPv4 (A) olarak çöz, A yoksa IPv6 (AAAA)
+                # kullan: sonraki IP kuralları hem çözülen hem de literal adreslere
+                # uygulanır ve doğrudan çıkış aynı adresleri kullanır.
+                {"action": "resolve", "server": "local", "strategy": "prefer_ipv4"},
+                # Genel unicast IPv6 (2000::/3) dışındaki aralıklar ve 2000::/3
+                # içindeki özel/ayrılmış aralıklar (dokümantasyon, 6to4, IPv4-eşlemeli,
+                # NAT64 dahil) reddedilir; global IPv6 çıkışı serbesttir.
                 {"ip_cidr": list(IPV6_DENY_CIDRS), "action": "reject"},
-                # Alan adlarını yalnızca IPv4 (A) olarak çöz: sonraki IP kuralları
-                # çözülen adreslere uygulanır ve doğrudan çıkış aynı adresleri kullanır.
-                {"action": "resolve", "server": "local", "strategy": "ipv4_only"},
                 # Genel olmayan/ayrılmış IPv4 aralıkları (CGNAT, 0/8, 192.0.0/24,
                 # benchmark, dokümantasyon, multicast, reserved dahil) reddedilir.
                 {"ip_cidr": list(IPV4_DENY_CIDRS), "action": "reject"},
@@ -185,15 +245,25 @@ def build_server_config(uuid: str, listen: str, port: int) -> dict:
     }
 
 
-def build_client_config(domain: str, uuid: str, auth_token: str) -> dict:
+def build_client_config(
+    domain: str,
+    uuid: str,
+    auth_token: str,
+    exclude_ips: Iterable[str] = (),
+) -> dict:
     """Fedora 43 x86_64 için tam TUN'lu, DNS hijack'li VMess AEAD WS istemcisi."""
     domain = validate_domain(domain)
     auth_token = validate_auth_token(auth_token)
-    # Bootstrap bilinçli olarak detoursuzdur: kendi doğrudan dialer'ını kullanır.
-    # Boş bir direct outbound'a detour (ör. varsayılan arayüzü olmayan netns'te)
-    # sing-box başlangıcında FATAL'e yol açar; kullanılmayan direct outbound da yoktur.
-    bootstrap = _mtls_dns_server("bootstrap")
-    remote = _mtls_dns_server("remote", "proxy")
+    # Bootstrap DoH ve VMess sunucusunun IP'leri host policy routing'de TUN'a
+    # yönlenmemelidir; route_exclude_address bu adresleri otomatik rotadan hariç tutar.
+    route_exclude_address = _route_exclude_addresses(exclude_ips)
+    # Bootstrap DoH TUN'a girmemelidir: auto_route + strict_route altında
+    # detoursuz istek TUN'a yönlenir. Explicit direct outbound + routing_mark
+    # fiziksel arayüze bağlanmayı sağlar; routing_mark onu boş direct outbound
+    # olmaktan çıkarır (varsayılan arayüzü olmayan netns'te FATAL vermez).
+    bootstrap = _doh_dns_server("bootstrap", HYAENA_DOH_IP, "direct")
+    # Uzak DoH sunucusunun alan adı bootstrap üzerinden IPv4 olarak çözülür.
+    remote = _doh_dns_server("remote", HYAENA_DOH_HOST, "proxy", "bootstrap")
     return {
         "log": {"level": "warn", "timestamp": True},
         "dns": {
@@ -207,11 +277,15 @@ def build_client_config(domain: str, uuid: str, auth_token: str) -> dict:
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "orbit0",
-                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                # IPv6 adresi/rotası bilinçli olarak yoktur: Firefox gibi kendi
+                # DoH'uyla AAAA alan tarayıcılar IPv6 bağlantısında RST yerine
+                # anında başarısız olup IPv4'e düşer; IPv6 erişimi desteklenmez.
+                "address": ["172.19.0.1/30"],
                 "mtu": 9000,
                 "dns_mode": "hijack",
                 "auto_route": True,
                 "strict_route": True,
+                "route_exclude_address": route_exclude_address,
             }
         ],
         "outbounds": [
@@ -228,14 +302,18 @@ def build_client_config(domain: str, uuid: str, auth_token: str) -> dict:
                     "server_name": domain,
                     "alpn": ["http/1.1"],
                 },
+                # Go WS istemcisi Host'a :443 ekler; Orbit kenarı bu biçimi
+                # reddettiği için Host'u açıkça port olmadan göndeririz.
                 "transport": {
                     "type": "ws",
                     "path": WS_PATH,
-                    "headers": {AUTH_HEADER: auth_token},
+                    "headers": {"Host": domain, AUTH_HEADER: auth_token},
                 },
                 # Dinamik alan adı yalnızca doğrudan, şifreli ve IPv4 bootstrap ile çözülür.
                 "domain_resolver": {"server": "bootstrap", "strategy": "ipv4_only"},
-            }
+            },
+            # Yalnızca bootstrap DoH tarafından kullanılır; normal trafik final=proxy'dir.
+            {"type": "direct", "tag": "direct", "routing_mark": 233},
         ],
         "route": {
             "auto_detect_interface": True,
