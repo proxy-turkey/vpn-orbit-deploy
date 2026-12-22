@@ -1,0 +1,10 @@
+{
+  "version": "1.0",
+  "runtime": "Python",
+  "buildCommand": "python3 server/build.py",
+  "runCommand": "python3 server/launch.py --bind 0.0.0.0",
+  "appPort": 8080,
+  "pollingInterval": "disabled",
+  "prPreviewEnabled": false,
+  "autoDeploy": false
+}
