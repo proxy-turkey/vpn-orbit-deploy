@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "id": "personal-1",
+      "algorithm": "ed25519",
+      "public_key": "4d0r9zWrRayPHXBux20JmJTBpT-5i49pmM1RWsnVryA"
+    }
+  ]
+}

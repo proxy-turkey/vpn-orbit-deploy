@@ -1,1 +1,2 @@
-# Yalnızca Python standart kütüphanesi kullanılır; üçüncü taraf bağımlılık yoktur.
+# Ağ geçidi ve istemci imzası için tek üçüncü taraf bağımlılık (Ed25519).
+cryptography>=44,<47

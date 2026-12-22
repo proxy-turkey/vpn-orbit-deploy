@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Flux Orbit sağlık kontrolü: yerel /tunnel WebSocket yükseltmesinin HTTP 101
-döndürdüğünü yalnızca Python standart kütüphanesiyle doğrular.
+"""Flux Orbit sağlık kontrolü: yerel ağ geçidinin `/healthz` uç noktasına
+yalnızca Python standart kütüphanesiyle HTTP GET gönderir ve HTTP 200 bekler.
+Ağ geçidi yalnızca loopback VMess arka ucuna TCP bağlantısı başarılıysa 200
+döndürür; kimlik doğrulama başlığı gerekmez.
 
-Kök GET / saf WebSocket sunucusunda başarısız olduğu için bu özel betik gerekir.
 APP_PORT, PORT'tan önce gelir; ikisi de yoksa 8080 kullanılır.
 """
 
 from __future__ import annotations
 
-import base64
 import os
 import socket
 import sys
 
 HOST = "127.0.0.1"
-WS_PATH = "/tunnel"
+HEALTH_PATH = "/healthz"
 MAX_RESPONSE = 8192
 
 
@@ -39,14 +39,10 @@ def main() -> int:
         print(f"health-check: {exc}", file=sys.stderr)
         return 2
 
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
     request = (
-        f"GET {WS_PATH} HTTP/1.1\r\n"
+        f"GET {HEALTH_PATH} HTTP/1.1\r\n"
         f"Host: {HOST}:{port}\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
+        "Connection: close\r\n"
         "\r\n"
     ).encode("ascii")
 
@@ -61,27 +57,21 @@ def main() -> int:
                     break
                 response += chunk
     except OSError as exc:
-        print(f"health-check: {HOST}:{port}{WS_PATH} bağlantısı başarısız: {exc}", file=sys.stderr)
+        print(
+            f"health-check: {HOST}:{port}{HEALTH_PATH} bağlantısı başarısız: {exc}",
+            file=sys.stderr,
+        )
         return 1
 
     header = response.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1", errors="replace")
     lines = header.split("\r\n")
     status = lines[0].split() if lines else []
-    if len(status) < 2 or not status[0].startswith("HTTP/1.") or status[1] != "101":
+    if len(status) < 2 or not status[0].startswith("HTTP/1.") or status[1] != "200":
         print(
-            f"health-check: {HOST}:{port}{WS_PATH} HTTP 101 döndürmedi: "
+            f"health-check: {HOST}:{port}{HEALTH_PATH} HTTP 200 döndürmedi: "
             f"{lines[0] if lines else '<boş yanıt>'}",
             file=sys.stderr,
         )
-        return 1
-
-    headers = {}
-    for line in lines[1:]:
-        if ":" in line:
-            name, value = line.split(":", 1)
-            headers[name.strip().lower()] = value.strip().lower()
-    if headers.get("upgrade") != "websocket":
-        print("health-check: yanıtta Upgrade: websocket yok", file=sys.stderr)
         return 1
     return 0
 

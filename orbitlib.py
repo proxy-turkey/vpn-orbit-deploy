@@ -22,6 +22,12 @@ ARCHIVE_MEMBER = f"sing-box-{SING_BOX_VERSION}-linux-amd64/sing-box"
 ARCHIVE_LICENSE_MEMBER = f"sing-box-{SING_BOX_VERSION}-linux-amd64/LICENSE"
 
 WS_PATH = "/tunnel"
+AUTH_HEADER = "X-Orbit-Auth"
+AUTH_TOKEN_PREFIX = "orbit-auth-v1"
+MAX_AUTH_TOKEN_LENGTH = 4096
+# Gateway arkasındaki iç VMess kullanıcısıdır; gizli değildir ve yalnızca
+# loopback'teki ağ geçidi erişebildiği için tek başına erişim sağlamaz.
+PUBLIC_VMESS_UUID = "7b0f5c1e-4c1a-4f0e-9f6d-2f7d9a6b3c58"
 DEFAULT_PORT = 8080
 CLOUDFLARE_DOH_IP = "1.1.1.1"
 CLOUDFLARE_DOH_NAME = "cloudflare-dns.com"
@@ -53,31 +59,20 @@ METADATA_CIDRS = [
 ]
 SMTP_PORTS = [25, 465, 587]
 
-_AUTH_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
-def validate_auth(value: str) -> str:
-    """ORBIT_AUTH değerini doğrular ve küçük harfli hex olarak döndürür."""
-    if not isinstance(value, str):
-        raise ValueError("ORBIT_AUTH bir metin olmalıdır")
-    auth = value.strip()
-    if not _AUTH_RE.fullmatch(auth):
-        raise ValueError("ORBIT_AUTH en az 32 karakterlik hex olmalıdır")
-    return auth.lower()
-
-
-def derive_uuid(value: str) -> str:
-    """ORBIT_AUTH'un ilk 32 hex karakterini 8-4-4-4-12 UUID biçimine çevirir.
-
-    Yalnızca ilk 32 hex kullanıldığından, sırrı döndürmek için kuyruk değil
-    ilk 32 hex dahil tüm ORBIT_AUTH değiştirilmelidir.
-    """
-    first32 = validate_auth(value)[:32]
-    return (
-        f"{first32[0:8]}-{first32[8:12]}-{first32[12:16]}-"
-        f"{first32[16:20]}-{first32[20:32]}"
-    )
+def validate_auth_token(token: str) -> str:
+    """Belirtecin boş olmadığını, 4096 sınırını ve başlık-güvenliğini doğrular."""
+    if (
+        not isinstance(token, str)
+        or not token
+        or len(token) > MAX_AUTH_TOKEN_LENGTH
+        or not token.isascii()
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token)
+    ):
+        raise ValueError("yetkilendirme belirteci biçimi geçersiz")
+    return token
 
 
 def validate_domain(value: str) -> str:
@@ -190,9 +185,10 @@ def build_server_config(uuid: str, listen: str, port: int) -> dict:
     }
 
 
-def build_client_config(domain: str, uuid: str) -> dict:
+def build_client_config(domain: str, uuid: str, auth_token: str) -> dict:
     """Fedora 43 x86_64 için tam TUN'lu, DNS hijack'li VMess AEAD WS istemcisi."""
     domain = validate_domain(domain)
+    auth_token = validate_auth_token(auth_token)
     # Bootstrap bilinçli olarak detoursuzdur: kendi doğrudan dialer'ını kullanır.
     # Boş bir direct outbound'a detour (ör. varsayılan arayüzü olmayan netns'te)
     # sing-box başlangıcında FATAL'e yol açar; kullanılmayan direct outbound da yoktur.
@@ -232,7 +228,11 @@ def build_client_config(domain: str, uuid: str) -> dict:
                     "server_name": domain,
                     "alpn": ["http/1.1"],
                 },
-                "transport": {"type": "ws", "path": WS_PATH},
+                "transport": {
+                    "type": "ws",
+                    "path": WS_PATH,
+                    "headers": {AUTH_HEADER: auth_token},
+                },
                 # Dinamik alan adı yalnızca doğrudan, şifreli ve IPv4 bootstrap ile çözülür.
                 "domain_resolver": {"server": "bootstrap", "strategy": "ipv4_only"},
             }
