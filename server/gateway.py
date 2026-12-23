@@ -32,6 +32,13 @@ CONNECT_TIMEOUT = 5.0
 HEALTH_TIMEOUT = 2.0
 MAX_CONNECTIONS = 128
 READ_CHUNK = 65536
+# FDM'in HAProxy'si uygulamaları varsayılan olarak HTTP/1.0 ile yoklar
+# (`GET / HTTP/1.0`; bazı sürümlerde `OPTIONS / HTTP/1.0`) ve 2xx/3xx dışındaki
+# yanıtta sunucuyu DOWN işaretler. Bu yollar için HTTP/1.0 kabul edilir;
+# yükseltme (upgrade) yolları HTTP/1.1 istemeye devam eder.
+HEALTH_PATHS = ("/", "/healthz")
+HEALTH_METHODS = ("GET", "OPTIONS")
+HEALTH_VERSIONS = ("HTTP/1.0", "HTTP/1.1")
 IPV6_DIAG_PATH = "/_diag/ipv6"
 IPV6_DIAG_PORT = 443
 IPV6_DIAG_TIMEOUT = 3.0
@@ -153,6 +160,19 @@ def _parse_head(head: bytes) -> tuple[str, str, str, dict[str, list[str]]]:
             raise BadRequest
         headers.setdefault(name.lower(), []).append(value)
     return method, target, version, headers
+
+
+def _is_health_request(method: str, target: str, version: str) -> bool:
+    """HAProxy/FDM sağlık yoklamasını kabul eder (HTTP/1.0 veya 1.1).
+
+    HTTP/1.0 yükseltme desteklemez; bu yüzden tolerans yalnızca yan etkisiz
+    sağlık yolları içindir. `/tunnel` el sıkışması hâlâ tam HTTP/1.1 ister.
+    """
+    return (
+        target in HEALTH_PATHS
+        and method in HEALTH_METHODS
+        and version in HEALTH_VERSIONS
+    )
 
 
 class Gateway:
@@ -302,7 +322,7 @@ class Gateway:
                 await _send_bytes(writer, RESPONSE_UNAUTHORIZED)
                 return
 
-            if method == "GET" and target == "/healthz" and version == "HTTP/1.1":
+            if _is_health_request(method, target, version):
                 await self._handle_health(writer)
                 return
 
