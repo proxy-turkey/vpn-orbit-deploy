@@ -23,11 +23,9 @@ from commercial import config as node_config  # noqa: E402
 
 BIN_PATH = ROOT / ".orbit" / "bin" / "sing-box"
 LICENSE_PATH = ROOT / ".orbit" / "LICENSE"
-ARCHIVE_MEMBER = (
-    f"sing-box-{node_config.SING_BOX_VERSION}/sing-box-{node_config.SING_BOX_VERSION}-linux-amd64/sing-box"
-)
+ARCHIVE_MEMBER = f"sing-box-{node_config.SING_BOX_VERSION}-linux-amd64/sing-box"
 ARCHIVE_LICENSE_MEMBER = (
-    f"sing-box-{node_config.SING_BOX_VERSION}/sing-box-{node_config.SING_BOX_VERSION}-linux-amd64/LICENSE"
+    f"sing-box-{node_config.SING_BOX_VERSION}-linux-amd64/LICENSE"
 )
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 MAX_BINARY_BYTES = 128 * 1024 * 1024
