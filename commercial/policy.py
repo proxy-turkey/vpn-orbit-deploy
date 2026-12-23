@@ -22,6 +22,13 @@ from urllib.parse import urlsplit
 PLAN_FREE = "free"
 PLAN_PREMIUM = "premium"
 
+# Yetki şeması/tele `max_sessions` alanını hâlâ zorunlu tuttuğu için kullanılan
+# uyumluluk değeri. Bu bir ürün tavanı DEĞİLDİR: hesap başına eşzamanlı oturum
+# sınırı uygulanmaz; kaynak güvenliği yalnızca Gateway'in global
+# ``MAX_CONNECTIONS`` sınırıyla korunur. Değer gerçek bir sınır olarak
+# yorumlanmamalıdır; yalnız şema alanını doldurur.
+MAX_COMPAT_SESSIONS = 1_000_000
+
 # Ücretsiz plan Cloudflare DoH uç noktasını kullanır; Hyaena'nın reklam/izleme
 # filtreleyen uç noktası premium plana ayrılmıştır. Her iki planda da normal
 # DNS sorguları tünel üzerinden HTTPS olarak taşınır.

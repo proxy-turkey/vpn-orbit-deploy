@@ -23,10 +23,12 @@ Güvenlik ve muhasebe sözleşmeleri:
 * Kira ve yetki süreleri, gerçek HTTP isteği başlamadan alınan monotonik
   zamanla çapalanır; yanıt gecikmesi veya büyük ``ttl`` değeri süreyi uzatamaz.
   Kira en fazla 60 saniyedir ve UTC ayının bitişini aşamaz.
-* ``account``, ``revision``, ``period``, ``rate`` ve ``max_sessions`` otorite
-  yanıtından gelir; istemci bunları uyduramaz. Oran kovası, ön ödemeli kredi ve
-  oturum tavanı hesap başına tek ve paylaşımlıdır; aynı hesabın tüm cihazları
-  bunları paylaşır.
+* ``account``, ``revision``, ``period`` ve ``rate`` otorite yanıtından gelir;
+  istemci bunları uyduramaz. Oran kovası ve ön ödemeli kredi hesap başına tek ve
+  paylaşımlıdır; aynı hesabın tüm cihazları bunları paylaşır. ``max_sessions``
+  alanı tel/şema uyumluluğu için katı biçimde doğrulanır ama hesap düzeyinde
+  oturum tavanı olarak UYGULANMAZ: ürün tavanı yoktur; eşzamanlı bağlantı
+  güvenliği global ``Gateway MAX_CONNECTIONS`` sınırıyla korunur.
 * Revizyon artarsa hesabın oturumları kapatılır ve kredisi silinir; dönem
   değişince de oturumlar ve kredi geçersizleşir. Eski/düşük revizyonlu veya
   eski dönemli yanıtlar daha yeni durumu ezemez.
@@ -213,7 +215,7 @@ class _HttpsDeviceTransport:
 
 
 class _ParsedLease:
-    __slots__ = ("account", "revision", "ttl", "period", "rate", "max_sessions")
+    __slots__ = ("account", "revision", "ttl", "period", "rate")
 
     def __init__(
         self,
@@ -222,14 +224,12 @@ class _ParsedLease:
         ttl: float,
         period: str,
         rate: float,
-        max_sessions: int,
     ) -> None:
         self.account = account
         self.revision = revision
         self.ttl = ttl
         self.period = period
         self.rate = rate
-        self.max_sessions = max_sessions
 
 
 class _Device:
@@ -241,7 +241,6 @@ class _Device:
         "account",
         "revision",
         "rate",
-        "max_sessions",
         "period",
         "deadline",
         "next_refresh",
@@ -257,7 +256,6 @@ class _Device:
         self.account: str | None = None
         self.revision = 0
         self.rate = 0.0
-        self.max_sessions = 0
         self.period = ""
         self.deadline = 0.0
         self.next_refresh = float("-inf")
@@ -284,7 +282,6 @@ class _AccountState:
         "reserve_inflight",
         "pending_reserve",
         "applied_ids",
-        "max_sessions",
     )
 
     def __init__(
@@ -293,7 +290,6 @@ class _AccountState:
         revision: int,
         period: str,
         rate: float,
-        max_sessions: int,
         now: float,
     ) -> None:
         self.account = account
@@ -309,7 +305,6 @@ class _AccountState:
         self.reserve_inflight: _ReserveFlight | None = None
         self.pending_reserve: _PendingReserve | None = None
         self.applied_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
-        self.max_sessions = max_sessions
 
 
 class _Session:
@@ -753,7 +748,6 @@ class DeviceStore:
         self,
         account: _AccountState,
         rate: float,
-        max_sessions: int,
         now: float,
     ) -> None:
         self._refill_bucket_locked(account, now)
@@ -768,7 +762,6 @@ class DeviceStore:
             account.tokens = min(new_capacity, account.tokens)
         account.rate = rate
         account.capacity = new_capacity
-        account.max_sessions = max_sessions
 
     def _account_for_lease_locked(
         self,
@@ -783,7 +776,6 @@ class DeviceStore:
                 parsed.revision,
                 parsed.period,
                 parsed.rate,
-                parsed.max_sessions,
                 now,
             )
             self._accounts[parsed.account] = account
@@ -798,7 +790,6 @@ class DeviceStore:
             self._update_account_limits_locked(
                 account,
                 parsed.rate,
-                parsed.max_sessions,
                 now,
             )
             return account
@@ -810,14 +801,12 @@ class DeviceStore:
             self._update_account_limits_locked(
                 account,
                 parsed.rate,
-                parsed.max_sessions,
                 now,
             )
             return account
         self._update_account_limits_locked(
             account,
             parsed.rate,
-            parsed.max_sessions,
             now,
         )
         return account
@@ -1099,26 +1088,29 @@ class DeviceStore:
         ttl = _validate_ttl(raw_ttl, MAX_LEASE_TTL_SECONDS)
         period = _validate_period(raw_period)
         rate = _validate_rate(raw_rate)
-        max_sessions = _validate_max_sessions(raw_sessions)
+        # `max_sessions` tel/şema uyumluluğu için zorunlu tutulur ve katı
+        # doğrulanır; değer hesap düzeyinde oturum tavanı olarak UYGULANMAZ.
+        if _validate_max_sessions(raw_sessions) is None:
+            return None
         if (
             account is None
             or revision is None
             or ttl is None
             or period is None
             or rate is None
-            or max_sessions is None
         ):
             return None
-        return _ParsedLease(account, revision, ttl, period, rate, max_sessions)
+        return _ParsedLease(account, revision, ttl, period, rate)
 
     @staticmethod
     def _parse_lease_denial(response: object) -> str | None:
         """Tam red biçimini (``ttl == 0`` + geçerli ``period``) tanır.
 
-        Pozitif ayrıştırıcı ``account``/``revision``/``rate``/``max_sessions``
-        ister; gerçek red yanıtı bunları taşımayabilir. Bu yüzden red, pozitif
-        ayrıştırmadan önce ve yalnız kesin biçimde tanınır; eksik/bozuk alan
-        yine ayrıştırma hatası sayılır (ağ hatasıyla karıştırılmaz).
+        Pozitif ayrıştırıcı ``account``/``revision``/``rate`` ister ve
+        ``max_sessions`` alanını uyumluluk için doğrular; gerçek red yanıtı
+        bunları taşımayabilir. Bu yüzden red, pozitif ayrıştırmadan önce ve
+        yalnız kesin biçimde tanınır; eksik/bozuk alan yine ayrıştırma hatası
+        sayılır (ağ hatasıyla karıştırılmaz).
         """
 
         if not isinstance(response, dict):
@@ -1227,7 +1219,6 @@ class DeviceStore:
         entry.account = parsed.account
         entry.revision = parsed.revision
         entry.rate = parsed.rate
-        entry.max_sessions = parsed.max_sessions
         entry.period = parsed.period
         entry.deadline = deadline
         entry.next_refresh = flight.request_started + min(
@@ -1302,8 +1293,6 @@ class DeviceStore:
                         now,
                         current_period,
                     )
-                    if len(account.sessions) >= account.max_sessions:
-                        return None
                     return self._new_session_locked(
                         entry,
                         account,
