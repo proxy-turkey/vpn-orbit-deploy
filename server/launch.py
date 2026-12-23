@@ -35,6 +35,9 @@ import orbitlib  # noqa: E402
 
 DEFAULT_AUTH_KEYS = ROOT / "server" / "authorized_keys.json"
 STARTUP_TIMEOUT = 10.0
+RELEASE_UDP_RUN_COMMAND = (
+    "python3 server/launch.py --bind 0.0.0.0 --allow-root --enable-udp"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -187,7 +190,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--enable-udp",
         action="store_true",
-        help="deneysel UDP pilotunu aç: tüm UDP'yi loopback udp-guard sürecine yönlendir (varsayılan kapalı)",
+        help=(
+            "deneysel UDP pilotunu aç: tüm UDP'yi loopback udp-guard sürecine "
+            "yönlendir (varsayılan kapalı; eski sabit Orbit çağrısı yalnızca "
+            "bitişik flux.json runCommand'ı bu bayrağı içeriyorsa otomatik açılır)"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -353,5 +360,26 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(tempdir, ignore_errors=True)
 
 
+def release_manifest_enables_legacy_udp() -> bool:
+    """Bitişik ROOT/flux.json güncel runCommand ile UDP pilotuna izin veriyor mu."""
+    try:
+        with (ROOT / "flux.json").open(encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("runCommand") == RELEASE_UDP_RUN_COMMAND
+    )
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    argv = list(sys.argv[1:])
+    # Eski Orbit sabit çağrısı (--bind 0.0.0.0 --allow-root) tek başına UDP'yi
+    # açmaz; bitişik ROOT/flux.json yalnızca bu bayrağı içeren güncel runCommand'ı
+    # taşıyorsa açılır. Eksik/geçersiz/eski manifest TCP-only'ye kapalı kalır.
+    # Diğer çağrılar yalnızca açık --enable-udp bayrağıyla UDP pilotunu açar.
+    if argv == ["--bind", "0.0.0.0", "--allow-root"]:
+        if release_manifest_enables_legacy_udp():
+            argv.append("--enable-udp")
+    raise SystemExit(main(argv))
