@@ -1,2 +1,1 @@
-# Ağ geçidi ve istemci imzası için tek üçüncü taraf bağımlılık (Ed25519).
 cryptography>=44,<47

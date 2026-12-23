@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
-"""Flux Orbit loopback SOCKS5 UDP ASSOCIATE koruması.
+"""Loopback SOCKS5 UDP ASSOCIATE guard for the commercial node.
 
-sing-box SOCKS outbound'u için yalnızca 127.0.0.1 üzerinde TCP dinler. Her TCP
-denetim bağlantısına geçici bir loopback UDP aktarım portu atar; tek bir genel
-IPv4 literal hedefe, her paketi doğrulayarak bağlı bir UDP soketi üzerinden
-iletişim kurar. Günlük tutmaz; hedef, veri veya belirteç yazmaz.
+sing-box routes UDP to this guard over a loopback SOCKS5 outbound. Each TCP
+control connection gets its own ephemeral loopback UDP relay port and may
+reach exactly one public IPv4 literal destination; every datagram is
+re-validated (no private, reserved, CGNAT, metadata or SMTP targets) before
+it is forwarded. Nothing is ever logged.
 """
 
 from __future__ import annotations
@@ -15,14 +15,8 @@ import contextlib
 import ipaddress
 import signal
 import socket
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-import orbitlib  # noqa: E402
+from .config import IPV4_DENY_CIDRS, METADATA_CIDRS, SMTP_PORTS
 
 SOCKS_VERSION = 5
 METHOD_NO_AUTH = 0
@@ -32,21 +26,41 @@ ATYP_DOMAIN = 3
 ATYP_IPV6 = 4
 
 LISTEN_HOST = "127.0.0.1"
-MAX_ASSOCIATIONS = 64
+MAX_ASSOCIATIONS = 256
 NEGOTIATION_TIMEOUT = 5.0
 IDLE_TIMEOUT = 60.0
 MAX_PENDING_DATAGRAMS = 32
 
+_IPV4_DENY_NETWORKS = tuple(
+    ipaddress.ip_network(cidr) for cidr in IPV4_DENY_CIDRS
+)
 _METADATA_IPV4_NETWORKS = tuple(
     network
-    for network in (ipaddress.ip_network(cidr) for cidr in orbitlib.METADATA_CIDRS)
+    for network in (ipaddress.ip_network(cidr) for cidr in METADATA_CIDRS)
     if network.version == 4
 )
-_SMTP_PORTS = frozenset(orbitlib.SMTP_PORTS)
+_SMTP_PORTS = frozenset(SMTP_PORTS)
 
 
 class _HandshakeError(Exception):
-    """SOCKS5 el sıkışması geçersiz veya yanıtı zaten gönderildi."""
+    """SOCKS5 handshake invalid or a reply was already written."""
+
+
+def is_public_ipv4(address: ipaddress.IPv4Address) -> bool:
+    """True only for globally routable, non-reserved IPv4 addresses."""
+    if (
+        not address.is_global
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    ):
+        return False
+    if any(address in network for network in _IPV4_DENY_NETWORKS):
+        return False
+    return not any(address in network for network in _METADATA_IPV4_NETWORKS)
 
 
 async def _close_writer(writer: asyncio.StreamWriter | None) -> None:
@@ -104,23 +118,19 @@ async def _negotiate(
     await reader.readexactly(2)
 
 
-def _parse_datagram(data: bytes) -> tuple[str, int] | None:
-    """SOCKS5 UDP isteğini doğrular; yalnız tek genel IPv4 literal kabul eder."""
+def validate_datagram(data: bytes) -> tuple[str, int] | None:
+    """Validate one SOCKS5 UDP request: single public IPv4 literal target."""
     if len(data) < 10:
         return None
     if data[0:2] != b"\x00\x00" or data[2] != 0 or data[3] != ATYP_IPV4:
         return None
-    try:
-        address = orbitlib.validate_public_ipv4(socket.inet_ntoa(data[4:8]))
-    except (OSError, ValueError):
-        return None
-    ip = ipaddress.IPv4Address(address)
-    if any(ip in network for network in _METADATA_IPV4_NETWORKS):
+    address = ipaddress.IPv4Address(data[4:8])
+    if not is_public_ipv4(address):
         return None
     port = int.from_bytes(data[8:10], "big")
     if port == 0 or port in _SMTP_PORTS:
         return None
-    return address, port
+    return str(address), port
 
 
 def _udp_reply_header(destination: tuple[str, int]) -> bytes:
@@ -148,9 +158,7 @@ class _ExternalProtocol(asyncio.DatagramProtocol):
 
 
 class _Association:
-    def __init__(
-        self, guard: Guard, reader: asyncio.StreamReader
-    ) -> None:
+    def __init__(self, guard: Guard, reader: asyncio.StreamReader) -> None:
         self.guard = guard
         self.reader = reader
         self.loop = asyncio.get_running_loop()
@@ -189,7 +197,7 @@ class _Association:
     def client_datagram(self, data: bytes, addr: tuple) -> None:
         if self.closed:
             return
-        destination = _parse_datagram(data)
+        destination = validate_datagram(data)
         if destination is None:
             return
         if self.destination is not None and destination != self.destination:
@@ -206,9 +214,7 @@ class _Association:
                 self.pending_payloads.append(payload)
             if not self.external_opening:
                 self.external_opening = True
-                self.external_task = self.loop.create_task(
-                    self._open_external()
-                )
+                self.external_task = self.loop.create_task(self._open_external())
 
     async def _open_external(self) -> None:
         assert self.destination is not None
@@ -250,8 +256,7 @@ class _Association:
         self.touch()
         try:
             self.client_transport.sendto(
-                _udp_reply_header(self.destination) + data,
-                self.client_addr,
+                _udp_reply_header(self.destination) + data, self.client_addr
             )
         except (OSError, RuntimeError):
             pass
@@ -292,7 +297,7 @@ class _Association:
 
 
 class Guard:
-    """SOCKS5 UDP ASSOCIATE isteklerini sınırlı ve tek hedefli aktarır."""
+    """Bounded, single-destination SOCKS5 UDP associate relay."""
 
     def __init__(
         self,
@@ -303,7 +308,7 @@ class Guard:
         idle_timeout: float | None = None,
     ) -> None:
         if not 0 <= int(port) <= 65535:
-            raise ValueError("port 0-65535 arasında olmalıdır")
+            raise ValueError("port must be 0-65535")
         self.port = int(port)
         self.max_associations = (
             MAX_ASSOCIATIONS if max_associations is None else max_associations
@@ -315,9 +320,9 @@ class Guard:
         )
         self.idle_timeout = IDLE_TIMEOUT if idle_timeout is None else idle_timeout
         if self.max_associations < 1:
-            raise ValueError("en az bir eşzamanlı birlikte çalışma gerekir")
+            raise ValueError("at least one association is required")
         if self.negotiation_timeout <= 0 or self.idle_timeout <= 0:
-            raise ValueError("zaman aşımları sıfırdan büyük olmalıdır")
+            raise ValueError("timeouts must be positive")
         self._server: asyncio.AbstractServer | None = None
         self._stopping = False
         self._starting = False
@@ -331,22 +336,15 @@ class Guard:
 
     async def start(self) -> None:
         if self._stopping or self._starting or self._server is not None:
-            raise RuntimeError(
-                "UDP koruması zaten çalışıyor veya durduruldu"
-            )
+            raise RuntimeError("UDP guard already running or stopped")
         self._starting = True
         server: asyncio.AbstractServer | None = None
         try:
             server = await asyncio.start_server(
-                self._handle,
-                host=LISTEN_HOST,
-                port=self.port,
-                backlog=128,
+                self._handle, host=LISTEN_HOST, port=self.port, backlog=128
             )
             if self._stopping:
-                raise RuntimeError(
-                    "UDP koruması başlatma sırasında durduruldu"
-                )
+                raise RuntimeError("UDP guard stopped while starting")
             self._server = server
             if server.sockets:
                 self.port = int(server.sockets[0].getsockname()[1])
@@ -384,9 +382,7 @@ class Guard:
     ) -> asyncio.DatagramTransport:
         loop = asyncio.get_running_loop()
         transport, _ = await loop.create_datagram_endpoint(
-            lambda: protocol,
-            remote_addr=destination,
-            family=socket.AF_INET,
+            lambda: protocol, remote_addr=destination, family=socket.AF_INET
         )
         return transport
 
@@ -421,7 +417,6 @@ class Guard:
                 OSError,
             ):
                 return
-
             loop = asyncio.get_running_loop()
             association = _Association(self, reader)
             try:
@@ -441,13 +436,11 @@ class Guard:
                 )
             except (ConnectionError, OSError):
                 return
-
             eof_task = loop.create_task(association.wait_control_eof())
             idle_task = loop.create_task(association.wait_idle())
             try:
                 await asyncio.wait(
-                    {eof_task, idle_task},
-                    return_when=asyncio.FIRST_COMPLETED,
+                    {eof_task, idle_task}, return_when=asyncio.FIRST_COMPLETED
                 )
             finally:
                 for pending in (eof_task, idle_task):
@@ -484,23 +477,18 @@ async def _serve(port: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Flux Orbit loopback SOCKS5 UDP guard"
-    )
+    parser = argparse.ArgumentParser(description="Hyaena Commercial UDP guard")
     parser.add_argument(
-        "--port", type=int, required=True, help="127.0.0.1 TCP dinleme portu"
+        "--port", type=int, required=True, help="loopback TCP listen port"
     )
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
-        print("Hata: port 1-65535 arasında olmalıdır", file=sys.stderr)
         return 2
     try:
         asyncio.run(_serve(args.port))
     except KeyboardInterrupt:
         return 0
-    except OSError as exc:
-        detail = exc.strerror or "başlatılamadı"
-        print(f"Hata: UDP koruması başlatılamadı: {detail}", file=sys.stderr)
+    except OSError:
         return 2
     return 0
 
